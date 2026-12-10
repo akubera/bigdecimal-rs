@@ -58,16 +58,28 @@ where
     let rhs = rhs.into();
     if rhs.is_zero() {
         let scale_diff = rhs.scale.saturating_sub(lhs.scale).max(0).min(15);
-        return lhs.to_owned_with_scale(lhs.scale + scale_diff);
+        let sum = lhs.to_owned_with_scale(lhs.scale + scale_diff);
+        return match ctx {
+            Some(ctx) => ctx.round_decimal(sum),
+            None => sum,
+        };
     }
     if lhs.is_zero() {
         let scale_diff = lhs.scale.saturating_sub(rhs.scale).max(0).min(15);
-        return rhs.to_owned_with_scale(rhs.scale + scale_diff);
+        let sum = rhs.to_owned_with_scale(rhs.scale + scale_diff);
+        return match ctx {
+            Some(ctx) => ctx.round_decimal(sum),
+            None => sum,
+        };
     }
 
     match lhs.scale.cmp(&rhs.scale) {
         Equal => {
-            add_aligned_bigdecimal_ref_ref(lhs, rhs)
+            let sum = add_aligned_bigdecimal_ref_ref(lhs, rhs);
+            match ctx {
+                Some(ctx) => ctx.round_decimal(sum),
+                None => sum,
+            }
         }
         Greater => {
             add_unaligned_bigdecimal_ref_ref(lhs, rhs, ctx)
@@ -158,18 +170,84 @@ fn add_aligned_bigdecimal_ref_ref(
 }
 
 fn add_unaligned_bigdecimal_ref_ref(
-    lhs: BigDecimalRef, rhs: BigDecimalRef, _ctx: Option<&Context>,
+    lhs: BigDecimalRef, rhs: BigDecimalRef, ctx: Option<&Context>,
 ) -> BigDecimal {
     debug_assert!(!lhs.is_zero() && !rhs.is_zero());
-    debug_assert!(lhs.scale >= rhs.scale);
+    debug_assert!(lhs.scale > rhs.scale);
 
-    let scale_diff = (lhs.scale - rhs.scale) as u64;
+    if let Some(ctx) = ctx {
+        if let Some(rounded) = add_unaligned_with_sticky_digit(lhs, rhs, ctx) {
+            return rounded;
+        }
+    }
+
+    let scale_diff = (i128::from(lhs.scale) - i128::from(rhs.scale)) as u64;
 
     let shifted_rhs_digits = rhs.digits * ten_to_the_uint(scale_diff);
     let shifted_rhs_int = BigInt::from_biguint(rhs.sign, shifted_rhs_digits);
     let shifted_rhs = BigDecimal::new(shifted_rhs_int, lhs.scale);
 
-    shifted_rhs + lhs
+    let sum = shifted_rhs + lhs;
+    match ctx {
+        Some(ctx) => ctx.round_decimal(sum),
+        None => sum,
+    }
+}
+
+/// When adding under a rounding `Context` and `lhs` lies strictly below both
+/// all digits of `rhs` and the rounding guard digit (even allowing for a
+/// 1-digit borrow when signs differ), `lhs` only affects rounding through its
+/// sign and non-zero sticky bit. Replace `lhs` with `±1` at a sticky position
+/// relative to `rhs` (around scale 0, then shifted back by `rhs.scale`) so
+/// rounding produces the exact same value and scale without materializing the
+/// zero gap or overflowing near `i64::MIN` / `i64::MAX`.
+fn add_unaligned_with_sticky_digit(
+    lhs: BigDecimalRef,
+    rhs: BigDecimalRef,
+    ctx: &Context,
+) -> Option<BigDecimal> {
+    use stdlib::convert::TryFrom;
+
+    debug_assert!(!lhs.is_zero() && !rhs.is_zero());
+    debug_assert!(lhs.scale > rhs.scale);
+
+    let rhs_digits = i128::from(rhs.count_digits());
+    let lhs_digits = i128::from(lhs.count_digits());
+
+    let rhs_lsd = -i128::from(rhs.scale);
+    let rhs_msd = rhs_digits - 1 + rhs_lsd;
+    let lhs_msd = lhs_digits - 1 - i128::from(lhs.scale);
+
+    let prec = i128::from(ctx.precision().get());
+
+    // Position strictly below both rhs's least significant digit and the
+    // lowest possible guard digit (rhs_msd - prec - 1 when borrowing drops
+    // the sum's MSD by 1).
+    let sticky_pos = rhs_lsd.min(rhs_msd - prec - 1) - 1;
+    if lhs_msd > sticky_pos {
+        return None;
+    }
+
+    let shift = u64::try_from(rhs_lsd - sticky_pos).ok()?;
+    let rel_scale = i64::try_from(shift).ok()?;
+
+    let mut shifted_rhs_digits = if shift < 20 {
+        rhs.digits * ten_to_the_u64(shift as u8)
+    } else {
+        rhs.digits * ten_to_the_uint(shift)
+    };
+
+    if rhs.sign == lhs.sign {
+        shifted_rhs_digits += 1u8;
+    } else {
+        debug_assert!(!shifted_rhs_digits.is_zero());
+        shifted_rhs_digits -= 1u8;
+    }
+
+    let approx = BigDecimal::new(BigInt::from_biguint(rhs.sign, shifted_rhs_digits), rel_scale);
+    let mut rounded = ctx.round_decimal(approx);
+    rounded.scale = rounded.scale.checked_add(rhs.scale).expect("precision overflow");
+    Some(rounded)
 }
 
 
