@@ -212,8 +212,7 @@ impl Context {
         A: Into<BigDecimalRef<'a>>,
         B: Into<BigDecimalRef<'b>>,
     {
-        let sum = a.into() + b.into();
-        *dest = sum.with_precision_round(self.precision, self.rounding)
+        *dest = arithmetic::addition::add_bigdecimal_refs(a, b, Some(self));
     }
 }
 
